@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.6.5 — 2026-12-16
+
+### A Short whose title can't be generated is retried
+
+When the LLM call failed (no API credit, a rate limit, an outage), a new
+vertical clip was marked `failed`, and nothing looks at failed clips again.
+
+- The clip now goes back in the queue with the error recorded, and each
+  30-minute queue pass tries again, up to 144 times (about 3 days). After that
+  it is marked `failed`.
+- Retried clips count toward the daily upload cap like any other.
+- Clips that already failed are left as they are.
+
 ## v2.6.4 — 2026-12-16
 
 ### Genres come from what was played, weighted by time

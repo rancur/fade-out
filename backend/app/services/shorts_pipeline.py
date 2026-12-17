@@ -121,6 +121,10 @@ DEDUPE_DAY_WEIGHT = 0.5
 # of slack over the 180s Shorts ceiling for YouTube's rounded durations).
 DEDUPE_MAX_MIX_DURATION = 185.0
 
+# A clip whose title could not be generated goes back in the queue and is tried
+# again by each drain pass. At the default 30-minute interval this is 3 days.
+METADATA_MAX_ATTEMPTS = 144
+
 MIN_SHORT_FILE_BYTES = 1024 * 1024  # 1 MB floor — same rationale as the mix watcher
 
 # "Backtrack 2026-05-14 21-03-22.mp4" -> recording datetime
@@ -1025,7 +1029,7 @@ class ShortsService:
             try:
                 await self._generate_metadata(session, short)
             except Exception as exc:
-                return await self._fail(session, short, f"metadata generation failed: {exc}")
+                return await self._requeue_metadata(session, short, exc)
 
             short.status = "ready"
             await session.commit()
@@ -1051,6 +1055,31 @@ class ShortsService:
                         platform="youtube",
                     )
             return short.status
+
+    async def _requeue_metadata(self, session, short: Short, exc: Exception) -> str:
+        """Queue a clip whose metadata generation failed, so the drain retries.
+
+        The usual causes (no API credit, rate limit, provider outage) clear up
+        on their own; nothing re-reads a ``failed`` row, so failing here lost
+        the clip. After METADATA_MAX_ATTEMPTS it does fail.
+        """
+        reason = f"metadata generation failed: {exc}"
+        md = dict(short.metadata_json or {})
+        attempts = int(md.pop("metadata_attempts", 0)) + 1
+        if attempts >= METADATA_MAX_ATTEMPTS:
+            short.metadata_json = md or None  # a manual retry starts afresh
+            return await self._fail(session, short, reason)
+        short.metadata_json = {**md, "metadata_attempts": attempts}
+        short.status = "queued"
+        short.error = reason[:2000]
+        await session.commit()
+        await activity_log.warn(
+            "shorts_metadata_retry",
+            f"Short will be retried ({os.path.basename(short.file_path)}): {reason}",
+            filename=os.path.basename(short.file_path),
+            platform="youtube",
+        )
+        return "queued"
 
     async def _generate_metadata(self, session, short: Short) -> None:
         # Recent titles feed the uniqueness rule so consecutive clips from the
@@ -1482,10 +1511,8 @@ class ShortsService:
                 short.status = "queued"  # back in line; the drain uploads next
                 await session.commit()
                 return True
-            # Generation failed (_finish_short recorded the error) — keep the
-            # clip queued so the next drain retries, and move on.
-            short.status = "queued"
-            await session.commit()
+            # Generation failed: _finish_short recorded the error and either
+            # left the clip queued for the next drain or gave up on it.
             return False
 
     async def drain_queue(self) -> Dict[str, Any]:

@@ -941,6 +941,41 @@ class TestDrainMetadataGate:
         assert summary["uploaded"] == 1
         assert summary["remaining"] == 1
 
+    async def test_a_new_clip_whose_title_fails_is_retried_by_the_drain(
+        self, prepared_db, monkeypatch
+    ):
+        # 2026-12-16: OpenAI ran out of credit for a few minutes and the two
+        # clips dropped meanwhile stayed `failed` for good.
+        _, uploader = _patch_pipeline(
+            monkeypatch, generator=FakeGenerator(raw="not json at all")
+        )
+        short_id = await _make_short()
+        service = ShortsService()
+
+        assert await service.process_short(short_id) == "queued"
+        short = await _get_short(short_id)
+        assert "metadata generation failed" in short.error
+        assert uploader.calls == []
+
+        _, uploader = _patch_pipeline(monkeypatch)
+        assert (await service.drain_queue())["uploaded"] == 1
+        short = await _get_short(short_id)
+        assert short.status == "uploaded" and short.error is None
+        assert len(uploader.calls) == 1
+
+    async def test_title_retries_stop_eventually(self, prepared_db, monkeypatch):
+        _patch_pipeline(monkeypatch, generator=FakeGenerator(raw="not json at all"))
+        monkeypatch.setattr(shorts_pipeline, "METADATA_MAX_ATTEMPTS", 3)
+        short_id = await _make_short()
+        service = ShortsService()
+
+        await service.process_short(short_id)
+        await service.drain_queue()
+        assert (await _get_short(short_id)).status == "queued"
+        await service.drain_queue()
+        assert (await _get_short(short_id)).status == "failed"
+        assert (await service.drain_queue())["remaining"] == 0
+
 
 # ---------------------------------------------------------------------------
 # Serialization
