@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.6.6 — 2026-12-16
+
+### Cue sheets are matched by their tracks, not only their date
+
+DJCTL names a sheet for the day its process started. Decks left on overnight
+put the next set in a sheet dated earlier, so fade-out never found it. A warm-up
+before the recording also shifted every time in the sheet, which got it rejected
+as too long. Either way the published tracklist came from fingerprints alone.
+
+- A sheet is accepted when at least four of its tracks line up with the
+  fingerprinted ones on a single clock offset. The offset moves its times onto
+  the recording's clock and drops anything played before it started.
+- Sheets dated up to 14 days before the recording are considered, if they were
+  still being written on or after that day.
+- A track both sources name is listed once, even when the release name or
+  artist punctuation differs. Beside an aligned sheet, a track fingerprinted
+  only once is left out.
+- If nothing lines up, the previous date-and-length match still applies.
+
 ## v2.6.5 — 2026-12-16
 
 ### A Short whose title can't be generated is retried
