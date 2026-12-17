@@ -6,7 +6,10 @@ from datetime import datetime
 
 from app.services.djctl_integration import (
     CueTrack,
+    align_cue_tracks,
+    find_carryover_cues,
     find_cue_for_audio,
+    fold_fingerprints,
     merge_tracklists,
     parse_cue_file,
     parse_cue_sessions,
@@ -275,3 +278,117 @@ class TestWebSocketListenerIsOptIn:
         from app.config import Settings
 
         assert Settings(_env_file=None).DJCTL_WS_URL == ""
+
+
+def _sheet(tracks, header='PERFORMER "DJ Mix"\nTITLE "Set"\nFILE "" WAVE\n'):
+    out = header
+    for i, (minute, artist, title) in enumerate(tracks, 1):
+        out += (f'  TRACK {i:02d} AUDIO\n    TITLE "{title}"\n'
+                f'    PERFORMER "{artist}"\n    INDEX 01 {minute:02d}:00:00\n')
+    return out
+
+
+class TestCueAlignment:
+    # Two warm-up plays, then the set starts 38 minutes into the sheet.
+    SHEET = [
+        (0, "A", "One"), (8, "B", "Two"),
+        (38, "A", "One (Extended Mix)"), (45, "B", "Two"), (52, "C", "Three"),
+        (60, "D", "Missed By Shazam"), (70, "E", "Five"), (80, "F", "Six"),
+    ]
+    HEARD = [
+        {"artist": "A", "title": "One", "timestamp_seconds": 30},
+        {"artist": "B", "title": "Two", "timestamp_seconds": 440},
+        {"artist": "C", "title": "Three (Original Mix)", "timestamp_seconds": 870},
+        {"artist": "E", "title": "Five", "timestamp_seconds": 1950},
+        {"artist": "X", "title": "Wrong Guess", "timestamp_seconds": 2200},
+    ]
+
+    def _write(self, tmp_path, name="djctl-2026-01-04.cue", tracks=None, written="2026-01-05"):
+        path = tmp_path / name
+        path.write_text(_sheet(tracks or self.SHEET))
+        ts = time.mktime(datetime.strptime(written, "%Y-%m-%d").timetuple())
+        os.utime(path, (ts, ts))
+        return str(path)
+
+    def test_warm_up_is_dropped_and_times_are_shifted(self, tmp_path):
+        tracks = align_cue_tracks(self._write(tmp_path), self.HEARD, 2700)
+        assert [t["title"] for t in tracks] == [
+            "One (Extended Mix)", "Two", "Three", "Missed By Shazam", "Five", "Six",
+        ]
+        assert tracks[0]["timestamp_seconds"] < 60
+        assert abs(tracks[3]["timestamp_seconds"] - 1350) < 60
+
+    def test_tracks_after_the_recording_are_dropped(self, tmp_path):
+        tracks = align_cue_tracks(self._write(tmp_path), self.HEARD, 2000)
+        assert tracks[-1]["title"] == "Five"
+
+    def test_another_set_sharing_a_few_tracks_is_refused(self, tmp_path):
+        # The same records in a different order never agree on one offset.
+        other = [(0, "E", "Five"), (9, "C", "Three"), (17, "A", "One"), (30, "B", "Two")]
+        assert align_cue_tracks(self._write(tmp_path, tracks=other), self.HEARD, 2700) is None
+
+    def test_no_fingerprints_or_duration_means_no_alignment(self, tmp_path):
+        cue = self._write(tmp_path)
+        assert align_cue_tracks(cue, [], 2700) is None
+        assert align_cue_tracks(cue, self.HEARD, None) is None
+
+    def test_one_record_under_two_names_is_listed_once(self):
+        cue = [{"artist": "H, LAXX", "title": "High From It feat. H (VIP)",
+                "timestamp_seconds": 5000.0, "timestamp_formatted": "1:23:20"}]
+        heard = [
+            {"artist": "LAXX", "title": "High from It (feat. H)",
+             "timestamp_seconds": 4905.0, "confidence": 0.7},
+            {"artist": "Y", "title": "Layered Track", "timestamp_seconds": 2000.0, "confidence": 0.7},
+            {"artist": "X", "title": "Heard Once", "timestamp_seconds": 3000.0, "confidence": 0.5},
+        ]
+        cues, kept = fold_fingerprints(cue, heard)
+        assert [(t["title"], t["timestamp_seconds"]) for t in cues] == [
+            ("High From It feat. H (VIP)", 4905.0)
+        ]
+        assert [t["title"] for t in kept] == ["Layered Track"]
+        assert cue[0]["timestamp_seconds"] == 5000.0  # input untouched
+
+    def test_carryover_needs_an_earlier_date_and_a_later_write(self, tmp_path):
+        good = self._write(tmp_path)
+        self._write(tmp_path, "djctl-2026-01-03.cue", written="2026-01-03")  # finished
+        self._write(tmp_path, "djctl-2026-01-06.cue", written="2026-01-06")  # later set
+        self._write(tmp_path, "djctl-2025-12-01.cue")  # too old
+        self._write(tmp_path, "djctl-spotify.cue")  # undated
+        assert find_carryover_cues("/x/2026-01-05 16-00-00.flac", str(tmp_path)) == [good]
+        assert find_carryover_cues("/x/undated.flac", str(tmp_path)) == []
+
+
+async def test_analyze_uses_a_misdated_sheet(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import handlers, track_genres
+
+    cue = TestCueAlignment()._write(tmp_path)
+    monkeypatch.setattr("app.services.djctl_integration.settings.DJCTL_CUE_PATH", str(tmp_path))
+
+    async def quiet(*args, **kwargs):
+        return None
+
+    async def default(key):
+        return {"detection_name_confidence_threshold": 0.5,
+                "detection_min_track_spacing_seconds": 90}[key]
+
+    async def genres(*args, **kwargs):
+        return {"genres": [], "shares": {}}
+
+    monkeypatch.setattr(handlers, "_emit_activity", quiet)
+    monkeypatch.setattr(handlers.app_config, "resolve", default)
+    monkeypatch.setattr(track_genres, "resolve_mix_genres", genres)
+
+    class Analyzer:
+        async def analyze(self, path, progress_cb=None):
+            return SimpleNamespace(
+                tracklist=[{**t, "confidence": 0.7} for t in TestCueAlignment.HEARD],
+                duration_seconds=2700, energy_profile=[], genres=[],
+            )
+
+    _, tracks, source = await handlers.analyze_audio_with_cue(
+        "/x/2026-01-05 16-00-00.flac", analyzer=Analyzer()
+    )
+    assert cue and source == "merged"
+    assert "Missed By Shazam" in [t["title"] for t in tracks]

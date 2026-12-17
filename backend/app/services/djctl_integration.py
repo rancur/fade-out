@@ -6,13 +6,20 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
+from statistics import median
 from typing import Any, Dict, List, Optional
 
 import websockets
 
 from app.config import settings
-from app.services.tracklist_utils import ID_LABEL, label_or_id
+from app.services.tracklist_utils import (
+    ID_LABEL,
+    base_title,
+    clean_tracklist,
+    format_timestamp,
+    label_or_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +135,8 @@ def parse_cue_sessions(cue_path: str) -> List[List[CueTrack]]:
             # Performer inside track block
             pm2 = _RE_PERFORMER.match(line_stripped)
             if pm2:
-                current_performer = pm2.group(1)
+                # Library tags separate artists with ";" ("Waeys;SMG").
+                current_performer = re.sub(r"\s*;\s*", ", ", pm2.group(1))
                 continue
 
             # Index inside track block
@@ -270,6 +278,153 @@ def find_cue_for_audio(audio_path: str, cue_directory: Optional[str] = None) -> 
 
     logger.info("No same-date CUE found for %s (date %s)", audio_path, audio_date)
     return None
+
+
+# DJCTL names a sheet for the day its process started. Decks left on overnight
+# keep writing to the same sheet, so a set can sit in one dated days earlier.
+MAX_CUE_AGE_DAYS = 14
+
+# Fingerprinted tracks that must agree on one clock offset before a sheet is
+# accepted as describing this recording.
+MIN_ALIGNED_TRACKS = 4
+
+# How far two matches may disagree about the offset. Fingerprint timestamps sit
+# on a 75s sampling grid and DJCTL reports a track some seconds after it starts.
+ALIGN_TOLERANCE_SECONDS = 60.0
+
+# A track is often audible under the previous one for a few minutes before
+# DJCTL features it, so a fingerprint can hear it well ahead of the sheet.
+SAME_TRACK_SECONDS = 240.0
+
+# Beside an aligned sheet, only a fingerprint heard more than once fills a gap.
+MIN_GAP_FILL_CONFIDENCE = 0.7
+
+
+def find_carryover_cues(audio_path: str, cue_directory: Optional[str] = None) -> List[str]:
+    """Sheets dated before the recording but still being written on or after it.
+
+    These are only candidates, newest first. Neither a filename date nor an
+    mtime proves a sheet belongs to a recording, so callers must confirm one
+    with :func:`align_cue_tracks` before using it.
+    """
+    cue_dir = cue_directory or settings.DJCTL_CUE_PATH
+    audio_date = _filename_date(audio_path)
+    if audio_date is None or not os.path.isdir(cue_dir):
+        return []
+
+    found = []
+    for fname in os.listdir(cue_dir):
+        cue_date = _filename_date(fname)
+        if not fname.lower().endswith(".cue") or cue_date is None:
+            continue
+        path = os.path.join(cue_dir, fname)
+        try:
+            written = datetime.fromtimestamp(os.path.getmtime(path)).date()
+        except OSError:
+            continue
+        if 0 < (audio_date - cue_date).days <= MAX_CUE_AGE_DAYS and written >= audio_date:
+            found.append((cue_date, path))
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def _filename_date(path: str) -> Optional[date]:
+    m = re.search(r"\d{4}-\d{2}-\d{2}", os.path.basename(path))
+    try:
+        return datetime.strptime(m.group(0), "%Y-%m-%d").date() if m else None
+    except ValueError:
+        return None
+
+
+def _title_key(title: Any) -> str:
+    """``base_title`` that also ignores an unbracketed "feat. X"."""
+    return base_title(re.split(r"\s+(?:feat|ft)\.?\s", base_title(title))[0])
+
+
+def fold_fingerprints(
+    cue_tracks: List[Dict[str, Any]], fingerprints: List[Dict[str, Any]]
+) -> tuple:
+    """Reconcile fingerprints with an aligned sheet before the two are merged.
+
+    Returns ``(cue_tracks, fingerprints)``. A fingerprint naming a track the
+    sheet has nearby is that track, even when the release name or artist
+    punctuation differs, so it only moves the start earlier. One-off guesses
+    are dropped: the decks already account for what was playing.
+    """
+    cues = [dict(t) for t in cue_tracks]
+    kept = []
+    for heard in fingerprints:
+        at = float(heard.get("timestamp_seconds") or 0.0)
+        same = [
+            c for c in cues
+            if _title_key(c["title"]) == _title_key(heard.get("title"))
+            and abs(c["timestamp_seconds"] - at) <= SAME_TRACK_SECONDS
+        ]
+        if same:
+            first = min(same, key=lambda c: abs(c["timestamp_seconds"] - at))
+            if at < first["timestamp_seconds"]:
+                first["timestamp_seconds"] = at
+                first["timestamp_formatted"] = format_timestamp(at)
+        elif float(heard.get("confidence") or 0.0) >= MIN_GAP_FILL_CONFIDENCE:
+            kept.append(heard)
+    return cues, kept
+
+
+def align_cue_tracks(
+    cue_path: str,
+    fingerprints: List[Dict[str, Any]],
+    duration_seconds: Optional[float],
+) -> Optional[List[Dict[str, Any]]]:
+    """Return the sheet's tracks on the recording's own clock, or None.
+
+    A sheet's clock starts at the first track DJCTL saw, which can be a warm-up
+    long before the recording began. Every title found in both lists votes for
+    the difference between the two clocks. The offset most distinct titles agree
+    on is the right one; titles replayed or misheard vote for scattered offsets
+    and lose. Too few votes means the sheet is from some other set.
+    """
+    if not duration_seconds or duration_seconds <= 0:
+        return None
+
+    heard: Dict[str, List[float]] = {}
+    for track in fingerprints or []:
+        title = label_or_id(track.get("title"))
+        if title != ID_LABEL:
+            heard.setdefault(_title_key(title), []).append(
+                float(track.get("timestamp_seconds") or 0.0)
+            )
+
+    best: Optional[tuple] = None  # (distinct titles, offset, session)
+    for session in parse_cue_sessions(cue_path):
+        votes = [
+            (cue.timestamp_seconds - at, _title_key(cue.title))
+            for cue in session
+            for at in heard.get(_title_key(cue.title), [])
+        ]
+        for centre, _ in votes:
+            near = [v for v in votes if abs(v[0] - centre) <= ALIGN_TOLERANCE_SECONDS]
+            titles = len({title for _, title in near})
+            if best is None or titles > best[0]:
+                best = (titles, median(offset for offset, _ in near), session)
+
+    if best is None or best[0] < MIN_ALIGNED_TRACKS:
+        return None
+
+    _, offset, session = best
+    aligned = []
+    for cue in session:
+        at = cue.timestamp_seconds - offset
+        # A start just before zero is the opening track; earlier is warm-up.
+        if -ALIGN_TOLERANCE_SECONDS <= at < duration_seconds:
+            aligned.append({
+                **cue.to_dict(),
+                "timestamp_seconds": round(max(0.0, at), 2),
+                "timestamp_formatted": format_timestamp(at),
+            })
+    logger.info(
+        "Aligned CUE %s to the recording: %d tracks, offset %.0fs, %d titles agree",
+        cue_path, len(aligned), offset, best[0],
+    )
+    return clean_tracklist(aligned)
 
 
 # --------------------------------------------------------------------------

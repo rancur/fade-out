@@ -290,12 +290,13 @@ async def analyze_audio_with_cue(
     progress_cb=None,
     analyzer=None,
 ):
-    """Analyze an audio file and merge with a date-matched CUE session.
+    """Analyze an audio file and merge with the CUE session that describes it.
 
     Shared core of the pipeline ``analyze`` step and the catalog tracklist
-    backfill. The CUE must match the audio's filename date AND contain a
-    session whose timestamps actually fit this recording — otherwise recent
-    unrelated DJCTL plays would override the fingerprinted tracklist. No valid
+    backfill. A CUE is accepted when its tracks line up with the fingerprinted
+    ones, or failing that when it matches the audio's filename date AND has a
+    session whose timestamps fit this recording — otherwise recent unrelated
+    DJCTL plays would override the fingerprinted tracklist. No valid
     CUE -> fingerprint-only. The confidence merge then weights the
     authoritative CUE timestamps/names above the Shazam fallback: CUE wins any
     overlap, Shazam only fills gaps (and fills CUE "Track N" placeholders),
@@ -307,23 +308,45 @@ async def analyze_audio_with_cue(
     """
     from app.services.audio_analyzer import AudioAnalyzer
     from app.services.confidence_merge import DetectionSource, merge_detections
-    from app.services.djctl_integration import find_cue_for_audio, select_cue_tracks
+    from app.services.djctl_integration import (
+        align_cue_tracks,
+        find_carryover_cues,
+        find_cue_for_audio,
+        fold_fingerprints,
+        select_cue_tracks,
+    )
     from app.services.tracklist_utils import clean_tracklist
 
     analyzer = analyzer or AudioAnalyzer()
     result = await analyzer.analyze(audio_path, progress_cb=progress_cb)
 
     cue_tracks = None
+    heard = result.tracklist
     cue_path = find_cue_for_audio(audio_path)
-    if cue_path:
+    # Matching the sheet's tracks against what was heard is stronger evidence
+    # than its filename date, and it also finds where the recording starts.
+    for path in ([cue_path] if cue_path else []) + find_carryover_cues(audio_path):
+        cue_tracks = align_cue_tracks(path, result.tracklist, result.duration_seconds)
+        if cue_tracks:
+            cue_name = os.path.basename(path)
+            await _emit_activity(
+                "info", "cue_aligned",
+                f"CUE {cue_name} matched by its tracks: {len(cue_tracks)} in this recording",
+                mix_id=mix_id, filename=cue_name, stage="analyze",
+                context={"tracks": len(cue_tracks)},
+            )
+            cue_tracks, heard = fold_fingerprints(cue_tracks, result.tracklist)
+            break
+
+    if cue_path and not cue_tracks:
         cue_name = os.path.basename(cue_path)
         await _emit_activity(
             "info", "cue_matched",
             f"CUE sheet matched by recording date: {cue_name}",
             mix_id=mix_id, filename=cue_name, stage="analyze",
         )
-        cue_tracks = select_cue_tracks(cue_path, result.duration_seconds)
-        if cue_tracks is None:
+        session = select_cue_tracks(cue_path, result.duration_seconds)
+        if session is None:
             logger.warning(
                 "CUE %s matched by date but no session fits mix duration %.0fs; "
                 "using fingerprint-only tracklist",
@@ -336,7 +359,8 @@ async def analyze_audio_with_cue(
                 mix_id=mix_id, filename=cue_name, stage="analyze",
             )
         else:
-            span = cue_tracks[-1].timestamp_seconds if cue_tracks else 0.0
+            cue_tracks = [t.to_dict() for t in session]
+            span = cue_tracks[-1]["timestamp_seconds"] if cue_tracks else 0.0
             await _emit_activity(
                 "info", "cue_session_selected",
                 f"CUE session selected from {cue_name}: {len(cue_tracks)} tracks "
@@ -344,20 +368,18 @@ async def analyze_audio_with_cue(
                 mix_id=mix_id, filename=cue_name, stage="analyze",
                 context={"tracks": len(cue_tracks), "span_seconds": round(span, 1)},
             )
-    else:
+    elif not cue_tracks:
         await _emit_activity(
             "info", "cue_none",
-            "No same-date CUE sheet found — tracklist will be fingerprint-only",
+            "No matching CUE sheet found — tracklist will be fingerprint-only",
             mix_id=mix_id, stage="analyze",
         )
 
     detection_sources = []
     if cue_tracks:
-        detection_sources.append(
-            DetectionSource("cue", [t.to_dict() for t in cue_tracks])
-        )
-    if result.tracklist:
-        detection_sources.append(DetectionSource("shazam", result.tracklist))
+        detection_sources.append(DetectionSource("cue", cue_tracks))
+    if heard:
+        detection_sources.append(DetectionSource("shazam", heard))
 
     merged = merge_detections(
         detection_sources,
