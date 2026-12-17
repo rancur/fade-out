@@ -117,9 +117,13 @@ _BUCKET_KEYWORDS: List[Tuple[str, str]] = [
 
 
 def _genre_bucket(texts: List[str]) -> Optional[str]:
-    """First keyword bucket (most specific wins) matching any of ``texts``."""
-    for keyword, bucket in _BUCKET_KEYWORDS:
-        for text in texts:
+    """Bucket of the first text that matches one (most specific keyword wins).
+
+    ``texts`` is in priority order. ``mix.genres`` is ordered by time played, so
+    a house set with some drum and bass in it belongs in House.
+    """
+    for text in texts:
+        for keyword, bucket in _BUCKET_KEYWORDS:
             if text and keyword_matches(text, keyword):
                 return bucket
     return None

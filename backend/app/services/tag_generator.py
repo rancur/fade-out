@@ -90,6 +90,11 @@ GENERIC_TAGS: List[str] = [
 ]
 
 
+# Genre tags taken from a multi-genre mix's main genre, and from each other one.
+LEAD_GENRE_TAGS = 8
+OTHER_GENRE_TAGS = 4
+
+
 class TagGenerator:
     """Generate optimized tags for SoundCloud and YouTube."""
 
@@ -124,10 +129,14 @@ class TagGenerator:
         # Current year
         _add(str(datetime.now().year))
 
-        # 2. Genre-specific tags
-        for genre in genres:
+        # 2. Genre-specific tags. Genres are ordered by time played; capping
+        # each one keeps the first from using up the whole tag budget.
+        for position, genre in enumerate(genres):
             genre_lower = genre.lower()
             genre_tag_list = GENRE_TAGS.get(genre_lower, [])
+            if len(genres) > 1:
+                cap = LEAD_GENRE_TAGS if position == 0 else OTHER_GENRE_TAGS
+                genre_tag_list = genre_tag_list[:cap]
 
             # Add the genre name itself
             _add(genre)

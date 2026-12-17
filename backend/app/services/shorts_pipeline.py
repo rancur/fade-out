@@ -222,7 +222,9 @@ TITLE RULES (Shorts algorithm):
   energy, never with the brand name.
 - Shorts now rank in YouTube search (dedicated Shorts carousel), so include
   searchable keywords: the track credit "{track_credit_hint}" when one is
-  given, and a genre word (house, techno, DnB, trance...).
+  given, and a genre word (house, techno, DnB, trance...). Use the track's
+  real genre from what you know of the artist and track; never infer it from a
+  word in the name. If you are not sure, say "electronic" instead of guessing.
 - Include exactly one fitting emoji.
 - No ALL-CAPS spam, no clickbait lies, no hashtags in the title.
 

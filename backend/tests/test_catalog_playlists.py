@@ -82,6 +82,8 @@ class TestClassifyPlaylist:
         ("genres", "expected"),
         [
             (["house"], "House"),
+            # Ordered by time played: the main genre decides.
+            (["house", "dubstep", "drum and bass"], "House"),
             (["techno"], "Techno"),
             (["drum and bass", "house"], "DnB & Jungle"),
             (["ambient"], "Melodic & Progressive"),

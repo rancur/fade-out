@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.6.4 — 2026-12-16
+
+### Genres come from what was played, weighted by time
+
+A set that was 60% house went out titled, tagged, illustrated and playlisted as
+drum and bass. One identified artist had "Jungle" in their name. The classifier
+searched artist and title text for genre words, and a single hit outranked
+every audio segment in the mix.
+
+- Each track on the final tracklist now gets one genre, and each genre is
+  weighted by the minutes its tracks were on. The main genre is the one that
+  played longest. Genres under 8% of the set are dropped. If none reaches 40%,
+  the mix is "open format".
+- A track's genre comes from the configured LLM, which sees the artist, title,
+  Shazam's genre and the tempo measured while it played. If the LLM is
+  unavailable, Shazam's genre, then an explicit label in the title, then tempo
+  are used. Words in an artist's name are never evidence.
+- One track speaks for at most 8 minutes, so a sparse tracklist can't let a
+  single track label an hour. Tempo covers the rest.
+- The shares are written to the activity log (`genres_resolved`).
+- Playlist organizing uses a mix's main genre. It used to pick DnB & Jungle for
+  any mix that listed drum and bass at all.
+- Tags cover every listed genre instead of the first one using them all up.
+- The Shorts prompt asks for the track's real genre and to avoid guessing.
+
 ## v2.6.3 — 2026-11-18
 
 ### Stuck-mix watchdog checks SoundCloud as it is now before reporting
