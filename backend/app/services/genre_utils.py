@@ -1,32 +1,11 @@
-"""Pure genre-keyword helpers (no heavy audio deps -- unit testable).
+"""Pure genre helpers (no heavy audio deps -- unit testable).
 
-Extracted from ``audio_analyzer`` so the keyword-boost logic can be tested
-without importing librosa/soundfile/shazamio.
+Extracted from ``audio_analyzer`` so the tempo classifier and keyword matching
+can be tested without importing librosa/soundfile/shazamio.
 """
 
 import re
 from typing import Dict, List, Optional, Tuple
-
-# Keyword -> genre boosts applied when a track's title/artist metadata mentions
-# the term. Ordered so more-specific genres are represented.
-GENRE_KEYWORDS: Dict[str, List[str]] = {
-    "house": ["house"],
-    "techno": ["techno"],
-    "trance": ["trance"],
-    "drum and bass": ["drum", "bass", "dnb", "d&b", "jungle", "liquid", "neurofunk"],
-    "dubstep": ["dubstep", "riddim", "brostep"],
-    "trap": ["trap"],
-    "garage": ["garage", "ukg", "2-step", "2step", "speed garage"],
-    "ambient": ["ambient", "chill"],
-    "breakbeat": ["breakbeat", "breaks"],
-}
-
-# Genres whose keyword match should take precedence over purely-spectral guesses.
-# A title/artist that literally says "dnb"/"dubstep"/"trap"/"garage"/"breaks" is a
-# far stronger signal than a BPM/centroid bin, so these lead the ordering.
-KEYWORD_PRECEDENCE_GENRES = frozenset(
-    {"drum and bass", "dubstep", "trap", "garage", "breakbeat"}
-)
 
 # Genre inference from spectral features: genre -> feature_name -> (low, high).
 # BPM ranges assume the tempo has been folded into a canonical dance window
@@ -91,21 +70,20 @@ def _best_genre_for_segment(bpm: float, centroid: float) -> Optional[str]:
 def classify_genres_from_segments(
     bpms: List[float],
     centroids: List[float],
-    track_texts: List[str],
     max_genres: int = 4,
 ) -> List[str]:
-    """Infer ordered genres from PER-SEGMENT features + track metadata.
+    """Infer ordered genres from PER-SEGMENT tempo and brightness alone.
 
     Unlike a single global ``mean(bpms)`` (which averages a multi-genre set into
     one wrong band), this tallies the arg-max genre of every sampled segment and
     orders by prevalence, so ``result[0]`` is the genre that actually dominates
-    the mix. Keyword matches from identified tracks win precedence over spectral
-    guesses. Returns ``["electronic"]`` when there is nothing to go on.
-    """
-    if not bpms:
-        return ["electronic"]
+    the mix. Returns ``["electronic"]`` when there is nothing to go on.
 
-    # Per-segment prevalence: argmax genre per sampled segment, tallied.
+    Track names are deliberately not considered here. They used to add keyword
+    votes that outranked every segment, so one artist with "Jungle" in the name
+    made a house set "drum and bass". Per-track evidence now lives in
+    ``track_genres``, weighted by how long each track played.
+    """
     prevalence: Dict[str, float] = {}
     for i, bpm in enumerate(bpms):
         centroid = centroids[i] if i < len(centroids) else 2000.0
@@ -113,26 +91,8 @@ def classify_genres_from_segments(
         if genre:
             prevalence[genre] = prevalence.get(genre, 0.0) + 1.0
 
-    # Keyword votes from identified-track metadata.
-    keyword_votes: Dict[str, float] = {}
-    for text in track_texts:
-        for genre in keyword_boosts(text):
-            keyword_votes[genre] = keyword_votes.get(genre, 0.0) + 1.0
-
-    total_segments = float(len(bpms))
-    scores: Dict[str, float] = dict(prevalence)
-    for genre, votes in keyword_votes.items():
-        # A keyword-confirmed genre must outrank any purely-spectral guess, so
-        # lift it above the max possible spectral prevalence. High-precedence
-        # bass-music genres get an extra nudge to lead when tied on keywords.
-        boost = total_segments + votes
-        if genre in KEYWORD_PRECEDENCE_GENRES:
-            boost += total_segments
-        scores[genre] = scores.get(genre, 0.0) + boost
-
-    ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-    result = [g for g, s in ordered if s > 0][:max_genres]
-    return result or ["electronic"]
+    ordered = sorted(prevalence.items(), key=lambda kv: kv[1], reverse=True)
+    return [g for g, _ in ordered][:max_genres] or ["electronic"]
 
 
 def keyword_matches(text: str, keyword: str) -> bool:
@@ -147,12 +107,3 @@ def keyword_matches(text: str, keyword: str) -> bool:
         return False
     pattern = r"(?<!\w)" + re.escape(keyword) + r"(?!\w)"
     return re.search(pattern, text, flags=re.IGNORECASE) is not None
-
-
-def keyword_boosts(text: str, boost: float = 1.5) -> Dict[str, float]:
-    """Return ``{genre: boost}`` for every genre whose keywords match ``text``."""
-    out: Dict[str, float] = {}
-    for genre, keywords in GENRE_KEYWORDS.items():
-        if any(keyword_matches(text, kw) for kw in keywords):
-            out[genre] = boost
-    return out

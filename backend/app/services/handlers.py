@@ -373,6 +373,29 @@ async def analyze_audio_with_cue(
     # Drop recognition noise (Unknown - Unknown) and consecutive duplicates, and
     # normalize timestamps before this list drives descriptions + chapters.
     final_tracklist = clean_tracklist(final_tracklist)
+
+    from app.services import track_genres
+
+    resolved = await track_genres.resolve_mix_genres(
+        final_tracklist,
+        result.energy_profile or [],
+        float(result.duration_seconds or 0.0),
+        provider_genres={
+            track_genres.track_key(t.get("artist"), t.get("title")): t["genre"]
+            for t in (result.tracklist or []) if t.get("genre")
+        },
+        mix_id=mix_id,
+    )
+    if resolved["shares"]:
+        result.genres = resolved["genres"]
+    await _emit_activity(
+        "info", "genres_resolved",
+        "Genres by time played: " + (
+            ", ".join(f"{g} {s:.0%}" for g, s in resolved["shares"].items())
+            or "no evidence, kept the tempo guess"
+        ),
+        mix_id=mix_id, stage="analyze", context=resolved,
+    )
     return result, final_tracklist, merged.source
 
 

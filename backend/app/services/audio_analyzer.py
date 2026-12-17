@@ -14,6 +14,7 @@ import soundfile as sf
 from shazamio import Shazam
 
 from app.config import settings
+from app.services.genre_utils import classify_genres_from_segments
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,8 @@ class TrackHit:
     # was independently recognized (a confirmed multi-hit is far more reliable
     # than a lone hit on blended DJ audio). Consumed by the confidence merge.
     confidence: Optional[float] = None
+    # The recognizer's own genre for the track ("House", "Dance"...), if given.
+    genre: Optional[str] = None
 
     def to_dict(self) -> dict:
         d = {
@@ -44,6 +47,8 @@ class TrackHit:
         }
         if self.confidence is not None:
             d["confidence"] = self.confidence
+        if self.genre:
+            d["genre"] = self.genre
         return d
 
 
@@ -130,6 +135,7 @@ class AudioAnalyzer:
                 "timestamp_seconds": t,
                 "rms": round(features["rms"], 4),
                 "bpm": round(features["bpm"], 1),
+                "centroid": round(features["centroid"], 1),
             })
 
         result.energy_profile = energy_points
@@ -143,10 +149,9 @@ class AudioAnalyzer:
         )
         result.tracklist = [t.to_dict() for t in tracklist]
 
-        # Genre classification from features + identified tracks
-        result.genres = self._classify_genres(
-            bpms, centroids, tracklist
-        )
+        # Tempo-only genres. The pipeline replaces these with the per-track,
+        # time-weighted answer once the final tracklist is known.
+        result.genres = classify_genres_from_segments(bpms, centroids)
 
         # Vibe classification from energy profile
         result.vibes = self._classify_vibes(energy_points)
@@ -361,7 +366,10 @@ class AudioAnalyzer:
         # DJ convention: an unidentified field is labelled "ID" (renders "ID - ID").
         title = track_info.get("title") or "ID"
         artist = track_info.get("subtitle") or "ID"
-        return TrackHit(title=title, artist=artist, timestamp_seconds=offset)
+        genre = (track_info.get("genres") or {}).get("primary")
+        return TrackHit(
+            title=title, artist=artist, timestamp_seconds=offset, genre=genre
+        )
 
     async def _audd_wav(self, wav_path: str, offset: float) -> Optional[TrackHit]:
         """Fallback recognition via AudD (https://audd.io). Requires a token.
@@ -410,28 +418,6 @@ class AudioAnalyzer:
                 os.unlink(wav_path)
             except OSError:
                 pass
-
-    def _classify_genres(
-        self,
-        bpms: List[float],
-        centroids: List[float],
-        tracklist: List[TrackHit],
-    ) -> List[str]:
-        """Infer genres from PER-SEGMENT features + track metadata.
-
-        Delegates to ``genre_utils.classify_genres_from_segments`` which tallies
-        the arg-max genre of every sampled segment (folding half/double-tempo
-        first) instead of scoring one global ``mean(bpms)``. Averaging a
-        multi-genre set previously landed a half-tempo DnB mix (~87 BPM) inside
-        house's 118-132 band and mislabelled the whole set. Word-boundary
-        keyword matches from identified tracks win precedence over spectral
-        guesses, and genres come back ordered by prevalence so ``genres[0]`` is
-        truly the primary genre.
-        """
-        from app.services.genre_utils import classify_genres_from_segments
-
-        track_texts = [f"{t.title} {t.artist}" for t in tracklist]
-        return classify_genres_from_segments(bpms, centroids, track_texts)
 
     def _classify_vibes(self, energy_points: List[Dict[str, Any]]) -> List[str]:
         """Classify overall vibes from energy profile."""

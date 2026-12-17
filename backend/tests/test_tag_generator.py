@@ -20,6 +20,12 @@ class TestGenerate:
         lowered = [t.lower() for t in tags]
         assert len(lowered) == len(set(lowered))
 
+    def test_main_genre_leaves_room_for_the_others(self):
+        tags = self.gen.generate(
+            genres=["house", "dubstep", "drum and bass"], vibes=["groovy"]
+        )
+        assert {"house music", "dubstep mix", "dnb mix"} <= set(tags)
+
     def test_includes_genre_and_vibe(self):
         tags = self.gen.generate(genres=["techno"], vibes=["intense"], max_tags=30)
         joined = " ".join(t.lower() for t in tags)
