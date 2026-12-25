@@ -206,7 +206,14 @@ SETTINGS_SCHEMA: Tuple[SettingDef, ...] = (
         label="LLM provider",
         help="Provider used for descriptions, titles, and tags.",
         type="enum", category="AI", column="llm_provider",
-        choices=("openai",), fallback="openai",
+        choices=("openai", "ollama"), fallback="openai",
+    ),
+    SettingDef(
+        key="llm_base_url",
+        label="Local LLM URL",
+        help="OpenAI-compatible endpoint used when the LLM provider is ollama "
+             "(e.g. http://<host>:11434/v1).",
+        type="str", category="AI", fallback="http://localhost:11434/v1",
     ),
     SettingDef(
         key="llm_model",

@@ -542,12 +542,12 @@ async def generate_short_metadata(
         session.add(
             AIUsage(
                 mix_id=None,
-                provider="openai",
+                provider=getattr(generator, "_provider", "openai"),
                 model=generator._model,
                 operation="shorts_metadata",
                 input_tokens=response.usage.prompt_tokens,
                 output_tokens=response.usage.completion_tokens,
-                cost_usd=round(
+                cost_usd=0.0 if getattr(generator, "_provider", "openai") == "ollama" else round(
                     price_for_model(
                         generator._model,
                         response.usage.prompt_tokens,
