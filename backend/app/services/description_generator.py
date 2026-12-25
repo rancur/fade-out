@@ -320,8 +320,19 @@ class DescriptionGenerator:
 
     def __init__(self, db_settings_json: Optional[Dict[str, Any]] = None) -> None:
         sj = db_settings_json or {}
-        api_key = sj.get("openai_api_key") or settings.OPENAI_API_KEY
-        self._client = openai.AsyncOpenAI(api_key=api_key)
+        self._provider = (sj.get("llm_provider") or "openai").lower()
+        # Extra request fields; empty for OpenAI.
+        self._extra_body: Dict[str, Any] = {}
+        if self._provider == "ollama":
+            # Local model through Ollama's OpenAI-compatible API. Nothing leaves
+            # the house and nothing is billed. Thinking models (qwen3.x) spend
+            # max_tokens on reasoning and return empty content unless it is off.
+            base_url = sj.get("llm_base_url") or "http://localhost:11434/v1"
+            self._client = openai.AsyncOpenAI(base_url=base_url, api_key="ollama")
+            self._extra_body = {"reasoning_effort": "none"}
+        else:
+            api_key = sj.get("openai_api_key") or settings.OPENAI_API_KEY
+            self._client = openai.AsyncOpenAI(api_key=api_key)
         # DB-configured model (Settings page) wins; env is the fallback.
         self._model = sj.get("llm_model") or settings.OPENAI_MODEL
 
@@ -340,6 +351,7 @@ class DescriptionGenerator:
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
+            extra_body=self._extra_body or None,
         )
         text = _response_text(response)
         if not text:
@@ -352,6 +364,7 @@ class DescriptionGenerator:
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                extra_body=self._extra_body or None,
             )
             text = _response_text(response)
             if not text:
@@ -734,11 +747,11 @@ class DescriptionGenerator:
     ) -> None:
         """Record AI token usage and estimated cost."""
         # Model-aware pricing so a changed OPENAI_MODEL is costed correctly.
-        cost = price_for_model(self._model, input_tokens, output_tokens)
+        cost = 0.0 if self._provider == "ollama" else price_for_model(self._model, input_tokens, output_tokens)
 
         usage = AIUsage(
             mix_id=mix_id,
-            provider="openai",
+            provider=self._provider,
             model=self._model,
             operation=operation,
             input_tokens=input_tokens,
