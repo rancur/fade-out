@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.6.7 — 2026-12-28
+
+### A Short's genre comes from Shazam and the tempo, not the LLM's memory
+
+The Shorts prompt asked the LLM to name the genre from what it knew of the
+artist and track, with no tempo and no store genre to check it against. A
+174 BPM drum and bass clip went out described as trance.
+
+- Each clip's tempo is now measured (same beat tracker as full mixes) and
+  Shazam's own genre is kept with the track ID.
+- The genre is decided before any text is written: Shazam's genre when it is
+  specific, then a genre label in the track title, then the v2.6.4 per-track
+  LLM call (given artist, title, Shazam's genre and the tempo) when the tempo
+  agrees with it, then the tempo alone, then "electronic".
+- The description prompt is handed that genre and its hashtags as settled.
+  Output that names a different genre is retried once, then rejected.
+- The decision and its evidence are stored on the clip (`metadata_json.genre`).
+- `ShortsService.preview_metadata` shows what the metadata step would write for
+  a clip without writing anything, so a change can be reviewed before it
+  reaches YouTube. Regenerating a clip analysed before this release measures
+  its tempo first.
+
 ## v2.6.6 — 2026-12-16
 
 ### Cue sheets are matched by their tracks, not only their date
