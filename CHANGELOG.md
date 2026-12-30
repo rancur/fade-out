@@ -22,6 +22,13 @@ artist and track, with no tempo and no store genre to check it against. A
   reaches YouTube. Regenerating a clip analysed before this release measures
   its tempo first.
 
+### Dependency audit exceptions
+
+- The audit now ignores only the advisory IDs listed in
+  `backend/pip-audit-ignore.txt`, and fails once a listed fix ships on PyPI.
+  The one entry is CVE-2026-137940 in Pillow 13.0.0 (ImageMath, which Fade Out
+  does not use); see `SECURITY-EXCEPTIONS.md` and #74.
+
 ## v2.6.6 — 2026-12-16
 
 ### Cue sheets are matched by their tracks, not only their date
