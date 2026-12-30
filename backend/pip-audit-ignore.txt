@@ -1,0 +1,10 @@
+# pip-audit exceptions, read by scripts/pip_audit_with_exceptions.py.
+#
+# One advisory per line:  <advisory ID>  <package>  <last affected version>  # reason
+# Only that one advisory is ignored; every other finding, in this package or any
+# other, still fails the audit. Once PyPI has a release of <package> newer than
+# <last affected version>, the audit fails until the line is removed, so an
+# exception cannot outlive its fix. Each entry is also recorded in
+# SECURITY-EXCEPTIONS.md.
+
+CVE-2026-137940  pillow  13.0.0  # GHSA-rr9w-vmjp-9cg9: ImageMath integer divide/modulo of INT32_MIN by -1 raises SIGFPE. Fade Out never calls ImageMath (no use in backend/ or in any installed dependency, checked 2026-12-30). Added 2026-12-30, owner-approved 2026-12-30. Remove when Pillow ships the fix.

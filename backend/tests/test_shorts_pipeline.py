@@ -38,13 +38,13 @@ class FakeGenerator:
 
     def __init__(self, payload=None, raw=None):
         self.payload = payload or {
-            "title": "Four decks, one drop 🔥 house heat from the desert",
+            "title": "Four decks, one drop 🔥 electronic heat from the desert",
             "description": (
                 "Live four-deck moment from the desert.\n"
                 "Track: Artist X - Track Y\n"
-                "#shorts #dj #house #djset #electronicmusic"
+                "#shorts #dj #electronicmusic #djset"
             ),
-            "tags": ["dj", "house", "dj set", "will see"],
+            "tags": ["dj", "electronic", "dj set", "will see"],
         }
         self.raw = raw
         self.last_prompt = None
@@ -80,6 +80,7 @@ def _patch_pipeline(
     generator=None,
     uploader=None,
     durations=None,  # optional {basename: duration} for multi-clip tests
+    bpm=None,
 ):
     generator = generator or FakeGenerator()
     uploader = uploader or FakeUploader()
@@ -94,7 +95,11 @@ def _patch_pipeline(
         return track
 
     monkeypatch.setattr(shorts_pipeline, "ffprobe_clip", fake_probe)
+    async def fake_tempo(path, dur):
+        return bpm
+
     monkeypatch.setattr(shorts_pipeline, "identify_track", fake_identify)
+    monkeypatch.setattr(shorts_pipeline, "measure_clip_tempo", fake_tempo)
     monkeypatch.setattr(
         shorts_pipeline, "get_description_generator", lambda sj: generator
     )
@@ -217,7 +222,7 @@ class TestMetadataGeneration:
         short = Short(file_path="/x.mp4", duration_seconds=30.0)
         payload = {
             "title": "Hooky title 🔥",
-            "description": "line one\n#shorts #dj #house",
+            "description": "line one\n#shorts #dj #electronicmusic",
             "tags": ["dj"],
         }
         gen = FakeGenerator(raw=f"```json\n{json.dumps(payload)}\n```")

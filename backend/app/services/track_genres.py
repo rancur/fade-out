@@ -241,8 +241,11 @@ async def classify_tracks_llm(
     db_settings_json: Optional[Dict[str, Any]] = None,
     session=None,
     mix_id: Optional[str] = None,
+    generator=None,
 ) -> Dict[str, str]:
     """Ask the LLM for each track's genre. Returns ``{track_key: genre}``.
+
+    ``generator`` defaults to a DescriptionGenerator for ``db_settings_json``.
 
     Answers outside :data:`TRACK_GENRES` are dropped, so a bad reply can only
     send a track to the fallbacks. Raises when the call or the JSON fails.
@@ -266,7 +269,8 @@ async def classify_tracks_llm(
             "recognizer": provider_genres.get(key),
         })
 
-    generator = DescriptionGenerator(db_settings_json=db_settings_json)
+    if generator is None:
+        generator = DescriptionGenerator(db_settings_json=db_settings_json)
     response, text = await generator._create_completion(
         TRACK_GENRE_PROMPT.format(
             vocabulary=", ".join(TRACK_GENRES),

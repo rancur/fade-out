@@ -226,22 +226,25 @@ TITLE RULES (Shorts algorithm):
   energy, never with the brand name.
 - Shorts now rank in YouTube search (dedicated Shorts carousel), so include
   searchable keywords: the track credit "{track_credit_hint}" when one is
-  given, and a genre word (house, techno, DnB, trance...). Use the track's
-  real genre from what you know of the artist and track; never infer it from a
-  word in the name. If you are not sure, say "electronic" instead of guessing.
+  given, and the genre word "{genre_word}".
 - Include exactly one fitting emoji.
 - No ALL-CAPS spam, no clickbait lies, no hashtags in the title.
 
 DESCRIPTION RULES:
 - 2-3 short lines: what's happening in the clip + the track credit line
   ("Track: Artist - Title") when a track is identified.
-- End with ONE hashtag line: #shorts #dj #<genre> plus 2-3 extra
+- End with ONE hashtag line: #shorts #dj {genre_hashtags} plus 2-3 extra
   discoverability hashtags (5-6 hashtags total — never more; past 15
   YouTube ignores them all). #shorts must be included.
 - No links or URLs (brand links are appended automatically). No sign-off.
 
-TAGS: 8-12 plain tags (no # prefix): genre keywords, "dj set", "dj mix
-shorts", track artist/title when identified, brand name.
+TAGS: 8-12 plain tags (no # prefix): "{genre_word}" genre keywords, "dj
+set", "dj mix shorts", track artist/title when identified, brand name.
+
+GENRE: the clip's genre is "{genre}". It was decided from the recognizer's
+genre and the measured tempo ({bpm_text}), so it is settled: use it, and never
+name, hint at or hashtag any other genre (no trance, techno, house... unless
+that IS the genre above).
 
 UNIQUENESS: recent Shorts titles already used — do NOT repeat their
 structure or wording:
@@ -251,6 +254,7 @@ CLIP DATA:
 - Recorded: {recorded_at}
 - Duration: {duration_seconds:.0f}s vertical clip from a live stream
 - Identified track: {track_credit}
+- Genre: {genre}
 
 Return ONLY the JSON object.\
 """
@@ -374,8 +378,12 @@ async def _extract_middle_audio(file_path: str, duration: float) -> Optional[str
 
 async def identify_track(
     file_path: str, duration: float
-) -> Tuple[Optional[str], Optional[str]]:
-    """Shazam the middle of the clip. Returns (artist, title) or (None, None).
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Shazam the middle of the clip. Returns (artist, title, genre).
+
+    ``genre`` is Shazam's own primary genre ("Drum & Bass", "Dance"...) and is
+    often vague; :mod:`short_genre` decides what to make of it. All three are
+    None when nothing was identified.
 
     Mirrors ``audio_analyzer._shazam_wav``: a clean no-match returns
     immediately; transient errors (rate limit, network) retry with backoff.
@@ -383,7 +391,7 @@ async def identify_track(
     """
     wav_path = await _extract_middle_audio(file_path, duration)
     if wav_path is None:
-        return None, None
+        return None, None, None
     try:
         result = None
         for attempt in range(SHAZAM_TRANSIENT_RETRIES + 1):
@@ -395,17 +403,93 @@ async def identify_track(
                     await asyncio.sleep(SHAZAM_RETRY_BACKOFF * (attempt + 1))
                     continue
                 logger.debug("Shazam failed for %s after retries: %s", file_path, exc)
-                return None, None
+                return None, None, None
         matches = (result or {}).get("matches") or []
         track_info = (result or {}).get("track") or {}
         if not matches or not track_info:
-            return None, None
-        return track_info.get("subtitle"), track_info.get("title")
+            return None, None, None
+        genre = (track_info.get("genres") or {}).get("primary")
+        return track_info.get("subtitle"), track_info.get("title"), genre
     finally:
         try:
             os.unlink(wav_path)
         except OSError:
             pass
+
+
+TEMPO_CLIP_SECONDS = 30
+
+
+def _beat_track(wav_path: str) -> Optional[float]:
+    import librosa
+    import numpy as np
+
+    y, sr = librosa.load(wav_path, sr=22050, mono=True)
+    if len(y) < sr * 4:  # under 4 s of audio says nothing about tempo
+        return None
+    tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+    bpm = float(np.atleast_1d(tempo)[0])
+    return bpm if bpm > 0 else None
+
+
+async def measure_clip_tempo(file_path: str, duration: float) -> Optional[float]:
+    """Measure the clip's tempo (BPM, folded into 90-180), or None.
+
+    Same beat tracker full mixes use (``audio_analyzer``), on up to
+    TEMPO_CLIP_SECONDS from the middle of the clip. Never raises: a clip
+    without a tempo still gets a genre from the other evidence.
+    """
+    from app.services.genre_utils import fold_tempo
+
+    seconds = min(float(TEMPO_CLIP_SECONDS), max(float(duration or 0.0), 0.0))
+    if seconds < 4:
+        return None
+    offset = max(0.0, duration / 2 - seconds / 2)
+    fd, wav_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-v", "error", "-y",
+            "-ss", f"{offset:.2f}", "-t", f"{seconds:.2f}",
+            "-i", file_path, "-vn", "-ac", "1", "-ar", "22050", wav_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await proc.communicate()
+        if proc.returncode != 0:
+            logger.debug(
+                "tempo extract failed for %s: %s",
+                file_path, err.decode(errors="replace")[:300],
+            )
+            return None
+        bpm = await asyncio.to_thread(_beat_track, wav_path)
+        return round(fold_tempo(bpm), 1) if bpm else None
+    except Exception as exc:
+        logger.warning("Tempo measurement failed for %s: %s", file_path, exc)
+        return None
+    finally:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
+async def collect_audio_signals(file_path: str, duration: float) -> Dict[str, Any]:
+    """Track ID + tempo for one clip: {artist, title, shazam_genre, bpm}.
+
+    Accepts the older two-value ``identify_track`` shape too (tests and any
+    caller that patches it).
+    """
+    ident = await identify_track(file_path, duration)
+    artist, title = ident[0], ident[1]
+    shazam_genre = ident[2] if len(ident) > 2 else None
+    bpm = await measure_clip_tempo(file_path, duration)
+    return {
+        "artist": artist,
+        "title": title,
+        "shazam_genre": shazam_genre,
+        "bpm": bpm,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -486,13 +570,36 @@ async def generate_short_metadata(
     brand: Optional[BrandSettings],
     db_settings_json: Optional[Dict[str, Any]],
     session=None,
+    genre_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """LLM-generate {title, description, tags} for a short.
+    """LLM-generate {title, description, tags, genre} for a short.
 
-    Reuses DescriptionGenerator's guarded completion call; the brand link
-    block (Twitch/SoundCloud/site/shop) is appended deterministically after
-    the model output, same as full-mix descriptions.
+    The genre is decided first from evidence (:mod:`short_genre`: Shazam's
+    genre, the measured tempo, then the LLM only where the tempo agrees) and
+    handed to the model as settled; output naming another genre is retried
+    once and then rejected. Reuses DescriptionGenerator's guarded completion
+    call; the brand link block (Twitch/SoundCloud/site/shop) is appended
+    deterministically after the model output, same as full-mix descriptions.
     """
+    from app.services import short_genre
+
+    if genre_info is None:
+        signals = (short.metadata_json or {}).get("audio_signals") or {}
+        genre_info = await short_genre.resolve_short_genre(
+            short.track_artist,
+            short.track_title,
+            signals.get("shazam_genre"),
+            signals.get("bpm"),
+            short.duration_seconds or 0.0,
+            db_settings_json=db_settings_json,
+            generator=get_description_generator(db_settings_json),
+        )
+    genre = genre_info.get("genre") or short_genre.FALLBACK_GENRE
+    genre_word, genre_hashtags = short_genre.GENRE_WORDING.get(
+        genre, short_genre.GENRE_WORDING[short_genre.FALLBACK_GENRE]
+    )
+    bpm = genre_info.get("bpm")
+
     track_credit = (
         f"{short.track_artist} - {short.track_title}"
         if short.track_artist and short.track_title
@@ -511,23 +618,46 @@ async def generate_short_metadata(
         recorded_at=recorded.strftime("%Y-%m-%d") if recorded else "unknown",
         duration_seconds=short.duration_seconds or 0.0,
         track_credit=track_credit,
+        genre=genre,
+        genre_word=genre_word,
+        genre_hashtags=genre_hashtags,
+        bpm_text=f"about {bpm:.0f} BPM" if bpm else "tempo not measured",
     )
 
     generator = get_description_generator(db_settings_json)
-    response, text = await generator._create_completion(
-        prompt, max_tokens=600, temperature=0.8
+    credit_text = (
+        f"{short.track_artist} - {short.track_title}"
+        if short.track_artist and short.track_title else ""
     )
+    for attempt in range(2):
+        response, text = await generator._create_completion(
+            prompt, max_tokens=600, temperature=0.8
+        )
 
-    try:
-        payload = json.loads(_strip_code_fences(text))
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError(f"Shorts metadata LLM returned non-JSON: {text[:200]!r}") from exc
+        try:
+            payload = json.loads(_strip_code_fences(text))
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(f"Shorts metadata LLM returned non-JSON: {text[:200]!r}") from exc
 
-    title = _enforce_title(str(payload.get("title") or ""))
-    description = str(payload.get("description") or "").strip()
-    tags = [str(t).strip() for t in (payload.get("tags") or []) if str(t).strip()][:15]
-    if not title or not description:
-        raise RuntimeError("Shorts metadata LLM returned empty title/description")
+        title = _enforce_title(str(payload.get("title") or ""))
+        description = str(payload.get("description") or "").strip()
+        tags = [str(t).strip() for t in (payload.get("tags") or []) if str(t).strip()][:15]
+        if not title or not description:
+            raise RuntimeError("Shorts metadata LLM returned empty title/description")
+
+        wrong = short_genre.conflicting_genres(
+            f"{title}\n{description}\n{' | '.join(tags)}", genre, ignore=credit_text
+        )
+        if not wrong:
+            break
+        logger.warning(
+            "Shorts metadata named %s for a %s clip (attempt %d)",
+            wrong, genre, attempt + 1,
+        )
+    else:
+        raise RuntimeError(
+            f"Shorts metadata kept naming {', '.join(wrong)} for a {genre} clip"
+        )
 
     description = _enforce_hashtags(description)
 
@@ -558,7 +688,12 @@ async def generate_short_metadata(
             )
         )
 
-    return {"title": title, "description": description, "tags": tags}
+    return {
+        "title": title,
+        "description": description,
+        "tags": tags,
+        "genre": genre_info,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1014,8 +1149,10 @@ class ShortsService:
             file_path = short.file_path
             duration = short.duration_seconds or 0.0
 
-        # Track ID — ffmpeg extract + Shazam with NO session open.
-        artist, title = await identify_track(file_path, duration)
+        # Track ID + tempo — ffmpeg extract, Shazam, beat tracker with NO
+        # session open.
+        signals = await collect_audio_signals(file_path, duration)
+        artist, title = signals["artist"], signals["title"]
 
         # Persist track ID, metadata, status, optional upload. The LLM/upload
         # awaits below run with all prior writes committed (only a WAL-safe
@@ -1024,6 +1161,13 @@ class ShortsService:
             short = await self._load_short(session, short_id)
             short.track_artist = artist
             short.track_title = title
+            short.metadata_json = {
+                **(short.metadata_json or {}),
+                "audio_signals": {
+                    "shazam_genre": signals["shazam_genre"],
+                    "bpm": signals["bpm"],
+                },
+            }
             await session.commit()
 
             try:
@@ -1108,10 +1252,110 @@ class ShortsService:
         short.title = meta["title"]
         short.description = meta["description"]
         short.tags = meta["tags"]
+        short.metadata_json = {**(short.metadata_json or {}), "genre": meta["genre"]}
         await session.commit()
+
+    async def _signals_for(self, short_id: str) -> Tuple[Short, Dict[str, Any]]:
+        """The clip's audio signals, measured now when they were never stored.
+
+        Clips analysed before the genre fix have a track ID but no tempo or
+        Shazam genre. Nothing is written here; no session is held across the
+        measurement.
+        """
+        async with async_session_factory() as session:
+            short = await self._load_short(session, short_id)
+            session.expunge(short)
+        stored = (short.metadata_json or {}).get("audio_signals")
+        if stored is not None:
+            return short, {
+                "artist": short.track_artist,
+                "title": short.track_title,
+                **stored,
+            }
+        if not os.path.exists(short.file_path or ""):
+            return short, {
+                "artist": short.track_artist, "title": short.track_title,
+                "shazam_genre": None, "bpm": None,
+            }
+        fresh = await collect_audio_signals(
+            short.file_path, short.duration_seconds or 0.0
+        )
+        if not (fresh.get("artist") and fresh.get("title")):
+            # Keep the stored track ID when the new pass found nothing.
+            fresh["artist"], fresh["title"] = short.track_artist, short.track_title
+        return short, fresh
+
+    async def preview_metadata(self, short_id: str) -> Dict[str, Any]:
+        """What the metadata step would write now, without writing anything.
+
+        Used to review a change before it reaches YouTube. Returns the current
+        and proposed title/description/tags and the genre evidence.
+        """
+        short, signals = await self._signals_for(short_id)
+        async with async_session_factory() as session:
+            recent = (
+                (
+                    await session.execute(
+                        select(Short.title)
+                        .where(Short.title.isnot(None), Short.id != short_id)
+                        .order_by(Short.detected_at.desc())
+                        .limit(20)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            brand = (
+                await session.execute(select(BrandSettings).where(BrandSettings.id == 1))
+            ).scalar_one_or_none()
+            app_row = (
+                await session.execute(select(AppSettings).where(AppSettings.id == 1))
+            ).scalar_one_or_none()
+            sj = dict(app_row.settings_json or {}) if app_row else {}
+        draft = Short(
+            file_path=short.file_path,
+            duration_seconds=short.duration_seconds,
+            track_artist=signals.get("artist"),
+            track_title=signals.get("title"),
+            metadata_json={"audio_signals": {
+                "shazam_genre": signals.get("shazam_genre"),
+                "bpm": signals.get("bpm"),
+            }},
+        )
+        meta = await generate_short_metadata(draft, list(recent), brand, sj, None)
+        return {
+            "id": short.id,
+            "youtube_video_id": short.youtube_video_id,
+            "track": {"artist": signals.get("artist"), "title": signals.get("title")},
+            "genre": meta["genre"],
+            "current": {
+                "title": short.title,
+                "description": short.description,
+                "tags": short.tags,
+            },
+            "proposed": {
+                "title": meta["title"],
+                "description": meta["description"],
+                "tags": meta["tags"],
+            },
+        }
 
     async def regenerate_metadata(self, short_id: str) -> Dict[str, Any]:
         """Re-run the LLM metadata step for an already-analyzed short."""
+        short, signals = await self._signals_for(short_id)
+        if not (short.metadata_json or {}).get("audio_signals"):
+            async with async_session_factory() as session:
+                row = await self._load_short(session, short_id)
+                row.track_artist = signals.get("artist")
+                row.track_title = signals.get("title")
+                row.metadata_json = {
+                    **(row.metadata_json or {}),
+                    "audio_signals": {
+                        "shazam_genre": signals.get("shazam_genre"),
+                        "bpm": signals.get("bpm"),
+                    },
+                }
+                await session.commit()
         async with async_session_factory() as session:
             short = (
                 await session.execute(select(Short).where(Short.id == short_id))
