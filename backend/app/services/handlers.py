@@ -5,7 +5,7 @@ import os
 import re
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -410,6 +410,7 @@ async def analyze_audio_with_cue(
     )
     if resolved["shares"]:
         result.genres = resolved["genres"]
+        result.genre_label = resolved.get("label") or {}
     await _emit_activity(
         "info", "genres_resolved",
         "Genres by time played: " + (
@@ -443,6 +444,7 @@ async def handle_analyze(
     mix.energy_profile = result.energy_profile
     mix.tracklist = final_tracklist
     mix.duration_seconds = result.duration_seconds
+    _store_genre_label(mix, result.genre_label)
 
     # YouTube chapters must be derived from the video that YouTube actually
     # gets, not from the FLAC SoundCloud gets. Measure the lead-in between the
@@ -473,6 +475,38 @@ async def handle_analyze(
     }
 
 
+def _store_genre_label(mix, label: Optional[dict]) -> None:
+    """Keep the multi-genre decision on the mix (``metadata_json.genre_label``).
+
+    A fresh analysis always replaces the old decision, and an analysis without
+    one removes it, so a title is never built from a stale label.
+    """
+    md = dict(mix.metadata_json or {})
+    if label:
+        md["genre_label"] = label
+    else:
+        md.pop("genre_label", None)
+    mix.metadata_json = md
+
+
+def _title_genres(mix) -> Tuple[List[str], Optional[str]]:
+    """Genres to hand the title/description prompts, and the title keyword.
+
+    A multi-genre label puts its genres first, in order of share, and gives
+    the title keyword ("Drum & Bass / House / Trance"). Anything else keeps
+    today's behaviour: ``mix.genres`` as stored, keyword from ``genres[0]``.
+    """
+    from app.services import multi_genre
+
+    genres = list(mix.genres or ["electronic"])
+    label = (mix.metadata_json or {}).get("genre_label")
+    term = multi_genre.title_term(label)
+    if term:
+        named = list(label["genres"])
+        genres = named + [g for g in genres if g not in named]
+    return genres, term
+
+
 # ---------------------------------------------------------------------------
 # generate_description
 # ---------------------------------------------------------------------------
@@ -493,7 +527,7 @@ async def handle_generate_description(
     mix = await _get_mix(mix_id, session)
     brand = await _get_brand_settings(session)
 
-    genres = mix.genres or ["electronic"]
+    genres, genre_term = _title_genres(mix)
     vibes = mix.vibes or ["mixed"]
     tracklist = mix.tracklist or []
     energy_profile = mix.energy_profile or []
@@ -531,6 +565,7 @@ async def handle_generate_description(
             filename=raw_filename,
             session=title_session,
             mix_id=mix_id,
+            genre_term=genre_term,
         )
         await title_session.commit()
     # SoundCloud reads mix.title, YouTube reads mix.title_youtube. Same string

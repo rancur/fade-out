@@ -135,6 +135,20 @@ def resolve_title_genre(genres: Optional[List[str]]) -> str:
     return GENRE_TITLE_TERMS.get(key, _FALLBACK_GENRE_TERM)[0]
 
 
+def resolve_mix_title_genre(mix: Any) -> str:
+    """The title keyword for a stored mix.
+
+    A multi-genre label (``metadata_json.genre_label``, see
+    :mod:`app.services.multi_genre`) names its genres in order of share,
+    "Drum & Bass / House / Trance". Every other mix keeps
+    :func:`resolve_title_genre` on ``mix.genres``.
+    """
+    from app.services.multi_genre import title_term
+
+    label = (getattr(mix, "metadata_json", None) or {}).get("genre_label")
+    return title_term(label) or resolve_title_genre(getattr(mix, "genres", None))
+
+
 def _genre_spellings(genre_term: str) -> tuple:
     """Accepted spellings for a resolved genre term (for presence checking)."""
     for term, spellings in GENRE_TITLE_TERMS.values():
@@ -472,6 +486,7 @@ class DescriptionGenerator:
         filename: str = "",
         session: Optional[AsyncSession] = None,
         mix_id: Optional[str] = None,
+        genre_term: Optional[str] = None,
     ) -> str:
         """Generate THE title for a mix — the one string both platforms use.
 
@@ -486,10 +501,14 @@ class DescriptionGenerator:
         against the ``used_creative`` registry (exact + fuzzy), collisions
         retry with feedback, a stubborn collision gets a deterministic
         volume-numeral suffix, and the accepted title is claimed.
+
+        ``genre_term`` overrides the keyword, for a multi-genre label
+        ("Drum & Bass / House / Trance"); by default it comes from
+        ``genres[0]`` as before.
         """
         from app.services import uniqueness
 
-        genre_term = resolve_title_genre(genres)
+        genre_term = genre_term or resolve_title_genre(genres)
 
         # Build a tracklist hint (first few artists for inspiration)
         tracklist_hint = ""

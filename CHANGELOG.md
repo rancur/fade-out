@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.6.8 — 2026-12-30
+
+### A mix that really has several genres is named with them
+
+Titles named one genre, the biggest by time played, so a set that was 45% drum
+and bass, 30% house and 25% trance went out as a "Drum & Bass Mix", and a set
+with no clear leader as "Open Format".
+
+- New `multi_genre` module. A genre is named when it played for at least 20% of
+  the set and most of that time is backed by more than the tempo: the
+  recognizer's own genre or a genre label in the track title (strong), or the
+  per-track LLM answer when the measured tempo agrees with it (medium). Two or
+  more such genres, biggest first and at most three, give a title like
+  "Mirage Reverberation | Drum & Bass / House / Trance Mix".
+- Tempo alone never adds a genre to a title. When the biggest genre rests on
+  tempo alone, nothing new is claimed and the title keeps today's keyword.
+  Single-genre mixes are unchanged.
+- `track_genres.genre_segments` cuts the set into stretches with their evidence
+  level; `genre_shares` is computed from it and returns the same numbers.
+- The decision is stored on the mix (`metadata_json.genre_label`), with the
+  shares, how well each is backed and a confidence (high, medium, low). The
+  title, the description prompt (genres in order of share) and back-catalog
+  title proposals read it.
+
 ## v2.6.7 — 2026-12-28
 
 ### A Short's genre comes from Shazam and the tempo, not the LLM's memory

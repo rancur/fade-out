@@ -444,6 +444,7 @@ async def _backfill_one(mix_id: str, file_info: Dict[str, Any], reason: str) -> 
         mix.genres = result.genres
         mix.vibes = result.vibes
         mix.energy_profile = result.energy_profile
+        handlers._store_genre_label(mix, getattr(result, "genre_label", None))
         if result.duration_seconds:
             mix.duration_seconds = result.duration_seconds
 

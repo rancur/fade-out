@@ -19,7 +19,7 @@ Evidence for a track, strongest first:
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.genre_utils import (
     _best_genre_for_segment,
@@ -167,33 +167,67 @@ def _median_bpm(
     return round(bpms[len(bpms) // 2], 1) if bpms else None
 
 
-def genre_shares(
+def _span_evidence(
+    key: str,
+    title: str,
+    energy_profile: List[Dict[str, Any]],
+    start: float,
+    end: float,
+    track_genres: Dict[str, str],
+    provider_genres: Dict[str, str],
+) -> Tuple[Optional[str], str]:
+    """The genre for one identified track's window and how sure it is.
+
+    The genre is picked exactly as before (LLM, recognizer, title, tempo).
+    The evidence level is what :mod:`multi_genre` needs to decide whether the
+    genre may be named in a title: an LLM answer the measured tempo
+    contradicts counts as weak, like the tempo itself.
+    """
+    from app.services.multi_genre import MEDIUM, STRONG, WEAK
+    from app.services.short_genre import tempo_consistent
+
+    llm = track_genres.get(key)
+    if llm:
+        bpm = _median_bpm(energy_profile, start, end)
+        return llm, MEDIUM if tempo_consistent(llm, bpm) else WEAK
+    provider = normalize_provider_genre(provider_genres.get(key))
+    if provider:
+        return provider, STRONG
+    titled = _title_genre(title)
+    if titled:
+        return titled, STRONG
+    return _tempo_genre(energy_profile, start, end), WEAK
+
+
+def genre_segments(
     tracklist: List[Dict[str, Any]],
     energy_profile: List[Dict[str, Any]],
     duration: float,
     track_genres: Optional[Dict[str, str]] = None,
     provider_genres: Optional[Dict[str, str]] = None,
-) -> Dict[str, float]:
-    """Share of the set (0-1) each genre was playing, biggest first."""
+) -> List[Dict[str, Any]]:
+    """The set cut into stretches: ``{"genre", "seconds", "evidence"}`` each.
+
+    Identified tracks speak for their window (capped at
+    :data:`MAX_TRACK_SECONDS`); the rest of the set is tempo, one sample at a
+    time, and is always ``weak`` evidence.
+    """
+    from app.services.multi_genre import WEAK, segment
+
     track_genres = track_genres or {}
     provider_genres = provider_genres or {}
-    seconds: Dict[str, float] = {}
-
-    def _add(genre: Optional[str], amount: float) -> None:
-        if genre and amount > 0:
-            seconds[genre] = seconds.get(genre, 0.0) + amount
+    out: List[Dict[str, Any]] = []
 
     spans = _spans(tracklist, duration)
     for span in spans:
         track = span["track"]
         key = track_key(track.get("artist"), track.get("title"))
-        genre = (
-            track_genres.get(key)
-            or normalize_provider_genre(provider_genres.get(key))
-            or _title_genre(str(track.get("title") or ""))
-            or _tempo_genre(energy_profile, span["start"], span["end"])
+        genre, evidence = _span_evidence(
+            key, str(track.get("title") or ""), energy_profile,
+            span["start"], span["end"], track_genres, provider_genres,
         )
-        _add(genre, span["end"] - span["start"])
+        if genre:
+            out.append(segment(genre, span["end"] - span["start"], evidence))
 
     # Stretches no identified track speaks for: tempo, one sample at a time.
     points = sorted(
@@ -208,11 +242,26 @@ def genre_shares(
             if i + 1 < len(points) else duration
         )
         later_starts = [s["start"] for s in spans if s["start"] > start]
-        _add(
-            _tempo_genre([point], start, start + 1),
-            min([end, *later_starts]) - start,
-        )
+        genre = _tempo_genre([point], start, start + 1)
+        amount = min([end, *later_starts]) - start
+        if genre and amount > 0:
+            out.append(segment(genre, amount, WEAK))
+    return out
 
+
+def genre_shares(
+    tracklist: List[Dict[str, Any]],
+    energy_profile: List[Dict[str, Any]],
+    duration: float,
+    track_genres: Optional[Dict[str, str]] = None,
+    provider_genres: Optional[Dict[str, str]] = None,
+) -> Dict[str, float]:
+    """Share of the set (0-1) each genre was playing, biggest first."""
+    seconds: Dict[str, float] = {}
+    for seg in genre_segments(
+        tracklist, energy_profile, duration, track_genres, provider_genres
+    ):
+        seconds[seg["genre"]] = seconds.get(seg["genre"], 0.0) + seg["seconds"]
     total = sum(seconds.values())
     if not total:
         return {}
@@ -303,7 +352,10 @@ async def resolve_mix_genres(
     provider_genres: Optional[Dict[str, str]] = None,
     mix_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Genres for a finished tracklist: ``{"genres", "shares", "llm_tracks"}``.
+    """Genres for a finished tracklist.
+
+    Returns ``{"genres", "shares", "llm_tracks", "label"}``; ``label`` is the
+    :func:`multi_genre.label_genres` decision on how many genres to name.
 
     Never raises for a provider problem: without the LLM the recognizer, title
     and tempo evidence still give a time-weighted answer.
@@ -335,13 +387,23 @@ async def resolve_mix_genres(
     except Exception as exc:
         logger.warning("Track genre lookup failed, using fallbacks: %s", exc)
 
+    from app.services.multi_genre import label_genres
+
+    segments = genre_segments(
+        tracklist, energy_profile, duration, track_genres, provider_genres
+    )
     shares = genre_shares(
         tracklist, energy_profile, duration, track_genres, provider_genres
     )
     genres = genres_from_shares(shares)
-    logger.info("Mix genres %s from shares %s", genres, shares)
+    label = label_genres(segments)
+    logger.info(
+        "Mix genres %s from shares %s; label %s (%s)",
+        genres, shares, label["kind"], label["reason"],
+    )
     return {
         "genres": genres,
         "shares": {g: round(s, 3) for g, s in shares.items()},
         "llm_tracks": len(track_genres),
+        "label": label,
     }

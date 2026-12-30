@@ -60,6 +60,9 @@ class AnalysisResult:
     tracklist: List[Dict[str, Any]] = field(default_factory=list)
     bpm_range: Tuple[float, float] = (0.0, 0.0)
     duration_seconds: float = 0.0
+    # How many genres the set may be named with (``multi_genre.label_genres``),
+    # set once the final tracklist is known. Empty until then.
+    genre_label: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
