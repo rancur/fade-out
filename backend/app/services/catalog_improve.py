@@ -50,7 +50,7 @@ from app.services.description_generator import (  # noqa: E402
     TITLE_TARGET_CHARS,
     enforce_title_shape,
     genre_in_title,  # noqa: F401  — re-exported for callers and tests
-    resolve_title_genre,
+    resolve_mix_title_genre,
 )
 
 # Words the improve LLM has historically leaned on to the point of parody
@@ -463,7 +463,7 @@ async def draft_improvement_llm(
     current_description = (
         mix.description_youtube or mix.description_soundcloud or ""
     )
-    genre_term = genre_term or resolve_title_genre(mix.genres)
+    genre_term = genre_term or resolve_mix_title_genre(mix)
     recent_used = (used_titles or [])[-MAX_USED_TITLES_IN_PROMPT:]
     used_titles_block = (
         "\n".join(f"- {t}" for t in recent_used) if recent_used else "(none)"
@@ -560,7 +560,7 @@ async def draft_with_diversity_guard(
     fails), keep the best draft we have — but banned wording is never merely
     warned about: it is stripped deterministically before the draft is
     returned, so retired series/date wording can never reach a proposal."""
-    genre_term = resolve_title_genre(mix.genres)
+    genre_term = resolve_mix_title_genre(mix)
     draft = await draft_improvement_llm(
         mix, generator, session, used_titles=used_titles, genre_term=genre_term
     )
@@ -906,7 +906,7 @@ async def run_improve(mix_ids: Optional[Any] = None) -> Dict[str, Any]:
                 summary["skipped"] += 1
                 continue
             unified = enforce_title_shape(
-                mix.title or "", resolve_title_genre(mix.genres)
+                mix.title or "", resolve_mix_title_genre(mix)
             )
             session.add(_title_proposal(mix, unified, _mix_platforms(mix)))
             summary["proposals_drafted"] += 1
